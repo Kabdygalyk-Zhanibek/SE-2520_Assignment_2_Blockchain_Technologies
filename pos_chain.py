@@ -198,8 +198,6 @@ def create_signed_tx(
     gathered = 0  
     want_locked = tx_type != "unstake"  
     for (tx_id, vout), out in utxo.items():
-        print(out["address"])
-        print(sender_addr)
         if (  
             out["address"] == sender_addr  
             and bool(out.get("locked")) == want_locked  
