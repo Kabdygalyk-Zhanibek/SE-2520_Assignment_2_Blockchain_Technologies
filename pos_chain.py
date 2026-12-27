@@ -8,7 +8,7 @@ from typing import Any
 
 from hash import sha256  
 from merkle_tree import merkle_tree  
-from RSA import pub_to_str, sign_message, str_to_pub, verify_signature
+from RSA import pub_to_str, sign_message, str_to_pub, verify_signature  
 
 REWARD_COINS = 10  
 FAUCET_COINS = 100  
@@ -109,16 +109,25 @@ def validate_user_tx(
     if tx_type not in ("transfer", "stake", "unstake"):  
         return False, "Forbidden transaction type"  
 
+    if tx.get("id") != compute_tx_id(tx):  
+        return False, "Transaction id mismatch"  
+
     sender_addr = pub_to_str(sender_pub)  
     utxo = build_utxo_set(state["blocks"])  
 
     pending_refs: set[tuple[str, int]] = set()  
+    pending_unstake_amounts: dict[str, int] = {}  
     for ptx in state.get("pending_transactions", []):  
         for inp in ptx.get("inputs", []):  
-            pending_refs.add((inp["tx_id"], inp["vout"]))  
+            key = (inp["tx_id"], inp["vout"])  
+            pending_refs.add(key)  
+            if ptx.get("type") == "unstake" and key in utxo and utxo[key].get("locked"):  
+                addr = utxo[key]["address"]  
+                pending_unstake_amounts[addr] = pending_unstake_amounts.get(addr, 0) + utxo[key]["amount"]  
 
     seen_refs: set[tuple[str, int]] = set()  
     input_sum = 0  
+    unstake_input_sum = 0  
     for inp in tx.get("inputs", []):  
         key = (inp["tx_id"], inp["vout"])  
         if key not in utxo:  
@@ -131,11 +140,13 @@ def validate_user_tx(
             return False, "Input does not belong to sender"  
         if tx_type in ("transfer", "stake") and out.get("locked"):  
             return False, "Cannot spend locked output"  
-        if tx_type == "unstake" and not out.get("locked"):  
+        if tx_type == "unstake" and out.get("locked"):
             return False, "Unstake requires locked output"  
         if not verify_signature(tx_payload_to_sign(tx), inp["signature"], sender_pub):  
             return False, "Invalid transaction signature"  
         input_sum += out["amount"]  
+        if tx_type == "unstake":  
+            unstake_input_sum += out["amount"]  
 
     if not tx.get("inputs"):  
         return False, "Transaction has no inputs"  
@@ -155,8 +166,9 @@ def validate_user_tx(
         return False, "Input sum does not equal output sum"  
 
     if tx_type == "unstake":  
-        remaining_locked = sum(o["amount"] for k, o in utxo.items() if k not in seen_refs and o.get("locked"))  
-        remaining_locked += sum(o["amount"] for o in tx["outputs"] if o.get("locked"))  
+        total_locked_now = sum(o["amount"] for o in utxo.values() if o.get("locked"))  
+        already_pending_unstake = sum(pending_unstake_amounts.values())  
+        remaining_locked = total_locked_now - already_pending_unstake - unstake_input_sum  
         if remaining_locked <= 0:  
             return False, "Unstake would leave no locked coins in system"  
 
@@ -176,13 +188,23 @@ def create_signed_tx(
     need_amount = sum(o["amount"] for o in outputs)  
 
     utxo = build_utxo_set(state["blocks"])  
-    pending_refs = {(i["tx_id"], i["vout"]) for p in state.get("pending_transactions", []) for i in p.get("inputs", [])}  
+    pending_refs = {  
+        (i["tx_id"], i["vout"])  
+        for p in state.get("pending_transactions", [])  
+        for i in p.get("inputs", [])  
+    }  
 
     selected_inputs: list[dict[str, Any]] = []  
     gathered = 0  
-    want_locked = tx_type == "unstake"  
-    for (tx_id, vout), out in utxo.items():  
-        if out["address"] == sender_addr and bool(out.get("locked")) == want_locked and (tx_id, vout) not in pending_refs:  
+    want_locked = tx_type != "unstake"  
+    for (tx_id, vout), out in utxo.items():
+        print(out["address"])
+        print(sender_addr)
+        if (  
+            out["address"] == sender_addr  
+            and bool(out.get("locked")) == want_locked  
+            and (tx_id, vout) not in pending_refs  
+        ):  
             selected_inputs.append({"tx_id": tx_id, "vout": vout, "signature": 0})  
             gathered += out["amount"]  
             if gathered >= need_amount:  
@@ -190,7 +212,11 @@ def create_signed_tx(
 
     final_outputs = [dict(o) for o in outputs]  
     if gathered > need_amount:  
-        final_outputs.append({"address": sender_addr, "amount": gathered - need_amount, "locked": want_locked})  
+        final_outputs.append({  
+            "address": sender_addr,  
+            "amount": gathered - need_amount,  
+            "locked": want_locked,  
+        })  
 
     tx = {  
         "type": tx_type,  
@@ -198,7 +224,7 @@ def create_signed_tx(
         "outputs": final_outputs,  
         "note": note,  
         "timestamp": time.time(),  
-    }  
+    }
     sig = sign_message(tx_payload_to_sign(tx), priv)  
     for inp in tx["inputs"]:  
         inp["signature"] = sig  
@@ -210,7 +236,11 @@ def create_signed_tx(
     return True, "OK", tx  
 
 
-def load_pos_chain(path: str, starter_validator: str = "Victor", starter_address: str = "0:1") -> dict[str, Any]:  
+def load_pos_chain(  
+    path: str,  
+    starter_validator: str = "Victor",  
+    starter_address: str = "0:1",  
+) -> dict[str, Any]:  
     if not os.path.exists(path):  
         g_tx = make_genesis_tx(starter_address)  
         header = {  
@@ -222,7 +252,11 @@ def load_pos_chain(path: str, starter_validator: str = "Victor", starter_address
             "validator_address": starter_address,  
             "signature": 0,  
         }  
-        genesis_block = {"header": header, "transactions": [g_tx], "hash": sha256(_canon(header).encode("utf-8"))}  
+        genesis_block = {  
+            "header": header,  
+            "transactions": [g_tx],  
+            "hash": sha256(_canon(header).encode("utf-8")),  
+        }  
         state = {  
             "starter_validator": starter_validator,  
             "starter_address": starter_address,  
@@ -288,8 +322,33 @@ def create_pos_block(path: str, wallet: dict[str, Any]) -> tuple[bool, str, dict
         name = state.get("names", {}).get(chosen_addr, chosen_addr[:12])  
         return False, f"Turn belongs to validator {name} (key not in this wallet)", None  
 
+    valid_pending: list[dict[str, Any]] = []  
+    accepted_refs: set[tuple[str, int]] = set()  
+    utxo_now = build_utxo_set(blocks)  
+    for ptx in state.get("pending_transactions", []):  
+        t_type = ptx.get("type")  
+        if t_type == "faucet":  
+            if ptx.get("id") == compute_tx_id(ptx) and len(ptx.get("outputs", [])) == 1:  
+                out = ptx["outputs"][0]  
+                if out["amount"] == FAUCET_COINS and not out.get("locked"):  
+                    valid_pending.append(ptx)  
+            continue  
+        refs = [(i["tx_id"], i["vout"]) for i in ptx.get("inputs", [])]  
+        if not refs or any(r in accepted_refs or r not in utxo_now for r in refs):  
+            continue  
+        sender_addr = utxo_now[refs[0]]["address"]  
+        try:  
+            sender_pub = str_to_pub(sender_addr)  
+        except Exception:  
+            continue  
+        temp_state = {**state, "pending_transactions": []}  
+        ok, _ = validate_user_tx(ptx, temp_state, sender_pub)  
+        if ok:  
+            valid_pending.append(ptx)  
+            accepted_refs.update(refs)  
+
     reward_tx = make_reward_tx(chosen_addr)  
-    txs = [reward_tx, *state.get("pending_transactions", [])]  
+    txs = [reward_tx, *valid_pending]  
     header_unsigned = {  
         "index": next_idx,  
         "timestamp": time.time(),  
@@ -317,7 +376,6 @@ def verify_pos_chain(state: dict[str, Any], pub_keys_by_addr: dict[str, tuple[in
     faucet_addrs: set[str] = set()  
     starter_addr = state.get("starter_address", "")  
     blocks_after_genesis = 0  
-    seen_outpoints: set[tuple[str, int]] = set()  
 
     for i, blk in enumerate(blocks):  
         h = blk["header"]  
@@ -348,32 +406,55 @@ def verify_pos_chain(state: dict[str, Any], pub_keys_by_addr: dict[str, tuple[in
                 return False, f"Block {i}: invalid reward"  
 
         utxo_before = build_utxo_set(blocks[:i])  
+        block_seen_outpoints: set[tuple[str, int]] = set()  
         for tx in txs:  
+            if tx.get("id") != compute_tx_id(tx):  
+                return False, f"Block {i}: invalid transaction id"  
             t_type = tx["type"]  
             if t_type == "faucet":  
-                addr = tx["outputs"][0]["address"]  
-                if addr == starter_addr or addr in faucet_addrs or tx["outputs"][0]["amount"] != FAUCET_COINS:  
+                outs = tx.get("outputs", [])  
+                if len(outs) != 1:  
+                    return False, f"Block {i}: invalid faucet outputs"  
+                out = outs[0]  
+                addr = out["address"]  
+                if (  
+                    addr == starter_addr  
+                    or addr in faucet_addrs  
+                    or out["amount"] != FAUCET_COINS  
+                    or out.get("locked")  
+                ):  
                     return False, f"Block {i}: invalid faucet"  
                 faucet_addrs.add(addr)  
             elif t_type in ("transfer", "stake", "unstake"):  
-                pub = pub_keys_by_addr.get(tx["outputs"][0]["address"]) if t_type == "unstake" else None  
+                if not tx.get("inputs"):  
+                    return False, f"Block {i}: transaction has no inputs"  
                 in_sum = 0  
                 for inp in tx["inputs"]:  
                     key = (inp["tx_id"], inp["vout"])  
-                    if key in seen_outpoints or key not in utxo_before:  
+                    if key in block_seen_outpoints or key not in utxo_before:  
                         return False, f"Block {i}: double spend or missing input"  
-                    seen_outpoints.add(key)  
+                    block_seen_outpoints.add(key)  
                     out = utxo_before[key]  
                     sender_pub = pub_keys_by_addr.get(out["address"])  
                     if not sender_pub or not verify_signature(tx_payload_to_sign(tx), inp["signature"], sender_pub):  
                         return False, f"Block {i}: wrong signature"  
                     if t_type in ("transfer", "stake") and out.get("locked"):  
                         return False, f"Block {i}: spent locked output"  
+                    if t_type == "unstake" and out.get("locked"):
+                        return False, f"Block {i}: unstake requires locked output"  
                     in_sum += out["amount"]  
-                out_sum = sum(o["amount"] for o in tx["outputs"])  
+                out_sum = 0  
+                for out in tx.get("outputs", []):  
+                    amt = out["amount"]  
+                    if not isinstance(amt, int) or isinstance(amt, bool) or amt <= 0:  
+                        return False, f"Block {i}: invalid output amount"  
+                    if t_type == "stake" and not out.get("locked"):  
+                        return False, f"Block {i}: stake output must be locked"  
+                    if t_type == "unstake" and out.get("locked"):  
+                        return False, f"Block {i}: unstake output must be unlocked"  
+                    out_sum += amt  
                 if in_sum != out_sum:  
                     return False, f"Block {i}: amount mismatch"  
-                _ = pub  
 
     final_utxo = build_utxo_set(blocks)  
     expected_total = GENESIS_STAKE + FAUCET_COINS * len(faucet_addrs) + REWARD_COINS * blocks_after_genesis  
